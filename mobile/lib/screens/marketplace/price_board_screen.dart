@@ -345,14 +345,13 @@ class _PriceBoardScreenState extends ConsumerState<PriceBoardScreen> {
   }
 }
 
-/// Ảnh loại gạo ở đầu dòng bảng giá — cao BẰNG dòng, sát mép trái, phủ (cover).
-/// Không tăng chiều cao dòng (chỉ chiếm phần trái). Thiếu ảnh → placeholder hạt gạo.
+/// Ảnh loại gạo ở đầu dòng bảng giá — khung vuông BO TRÒN CẢ 4 GÓC, lùi nhẹ khỏi
+/// mép dòng (không còn 2 góc phải cắt thẳng). Thiếu ảnh → placeholder hạt gạo.
 class _PriceThumb extends StatelessWidget {
   final String? imageUrl;
   const _PriceThumb({this.imageUrl});
 
   Widget _placeholder() => Container(
-        width: 46,
         alignment: Alignment.center,
         color: AppColors.primary.withValues(alpha: 0.06),
         child: Icon(Icons.grain, size: 22, color: AppColors.textHint.withValues(alpha: 0.5)),
@@ -360,14 +359,19 @@ class _PriceThumb extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (imageUrl == null || imageUrl!.isEmpty) return _placeholder();
-    return SizedBox(
-      width: 46,
-      child: CachedNetworkImage(
-        imageUrl: imageUrl!,
-        fit: BoxFit.cover,
-        placeholder: (_, __) => Container(color: AppColors.primary.withValues(alpha: 0.05)),
-        errorWidget: (_, __, ___) => _placeholder(),
+    final Widget inner = (imageUrl == null || imageUrl!.isEmpty)
+        ? _placeholder()
+        : CachedNetworkImage(
+            imageUrl: imageUrl!,
+            fit: BoxFit.cover,
+            placeholder: (_, __) => Container(color: AppColors.primary.withValues(alpha: 0.05)),
+            errorWidget: (_, __, ___) => _placeholder(),
+          );
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(5, 5, 0, 5),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: SizedBox(width: 40, child: inner),
       ),
     );
   }
