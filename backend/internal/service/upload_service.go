@@ -123,6 +123,16 @@ func (s *UploadService) UploadImage(ctx context.Context, folder string, file io.
 		return nil, ErrInvalidFileType
 	}
 
+	// Nắn hướng ảnh theo EXIF rồi xoá cờ EXIF: file lưu luôn đúng chiều vật lý,
+	// không phụ thuộc client có tôn trọng EXIF hay không (web <img> có, nhưng
+	// thumbnail Go và một số client bỏ qua). Chỉ ghi lại khi THỰC SỰ phải xoay.
+	if contentType == "image/jpeg" {
+		if oriented, changed := autoOrientJPEG(fileBytes); changed {
+			fileBytes = oriented
+			ext = ".jpg"
+		}
+	}
+
 	uniqueName := fmt.Sprintf("%s%s", uuid.New().String(), ext)
 
 	// Upload original image.
@@ -239,11 +249,48 @@ func (s *UploadService) ConfirmPresignedUpload(ctx context.Context, key string) 
 	}
 	folder, filename := parts[0], parts[1]
 
+	// Nắn hướng theo EXIF: ảnh upload qua presigned URL vào thẳng MinIO (còn
+	// nguyên EXIF). Nếu phải xoay, ghi đè lại chính object gốc bằng pixel đã nắn
+	// (xoá EXIF) rồi tạo thumbnail từ đó → gốc + thumb cùng đúng chiều.
+	if oriented, changed := autoOrientJPEG(imgData); changed {
+		imgData = oriented
+		if _, upErr := s.storage.Upload(ctx, folder, filename, bytes.NewReader(imgData), int64(len(imgData)), "image/jpeg"); upErr != nil {
+			log.Printf("auto-orient re-upload failed for %s: %v", key, upErr)
+		}
+	}
+
 	thumbURL, err := s.generateAndUploadThumbnail(ctx, folder, filename, imgData)
 	if err != nil {
 		return "", fmt.Errorf("generate thumbnail: %w", err)
 	}
 	return thumbURL, nil
+}
+
+// ReorientStoredImage nắn lại MỘT ảnh đã lưu theo EXIF: tải object gốc, nếu cờ
+// EXIF yêu cầu xoay thì ghi đè chính nó bằng pixel đã nắn (xoá EXIF) và tạo lại
+// thumbnail. Trả changed=true khi thực sự có xoay. Dùng cho lệnh bảo trì 1 lần
+// để dọn các ảnh cũ upload trước khi có auto-orient.
+func (s *UploadService) ReorientStoredImage(ctx context.Context, key string) (bool, error) {
+	data, err := s.storage.GetObject(ctx, key)
+	if err != nil {
+		return false, fmt.Errorf("get %s: %w", key, err)
+	}
+	oriented, changed := autoOrientJPEG(data)
+	if !changed {
+		return false, nil
+	}
+	parts := strings.SplitN(key, "/", 2)
+	if len(parts) != 2 {
+		return false, fmt.Errorf("invalid key format: %s", key)
+	}
+	folder, filename := parts[0], parts[1]
+	if _, err := s.storage.Upload(ctx, folder, filename, bytes.NewReader(oriented), int64(len(oriented)), "image/jpeg"); err != nil {
+		return false, fmt.Errorf("reupload %s: %w", key, err)
+	}
+	if _, err := s.generateAndUploadThumbnail(ctx, folder, filename, oriented); err != nil {
+		log.Printf("reorient thumbnail failed for %s: %v", key, err)
+	}
+	return true, nil
 }
 
 func (s *UploadService) UploadAudio(ctx context.Context, file io.Reader, size int64, contentType, originalFilename string) (string, error) {

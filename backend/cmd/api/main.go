@@ -2,12 +2,16 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/gin-contrib/gzip"
 	"github.com/gin-gonic/gin"
@@ -91,6 +95,17 @@ func main() {
 			slog.Info("MinIO connected, bucket ready")
 		}
 		storageClient = minioClient
+	}
+
+	// Lệnh bảo trì 1 lần: nắn lại hướng (EXIF) cho ảnh cũ đã lưu. Chạy:
+	//   ./api reorient
+	if len(os.Args) > 1 && os.Args[1] == "reorient" {
+		if storageClient == nil {
+			slog.Error("reorient: storage chưa sẵn sàng")
+			os.Exit(1)
+		}
+		runReorient(context.Background(), pgPool, storageClient, cfg.MinIOPublicURL)
+		return
 	}
 
 	// --- Cache layer ---
@@ -765,4 +780,79 @@ func main() {
 	authLimiter.Stop()
 
 	slog.Info("Server stopped")
+}
+
+// runReorient là lệnh bảo trì 1 lần: quét mọi URL ảnh trong DB (tin đăng +
+// avatar), nắn lại hướng theo EXIF và ghi đè (kèm tạo lại thumbnail). An toàn
+// chạy lại nhiều lần: ảnh đã đúng chiều sẽ bị bỏ qua (không ghi lại).
+func runReorient(ctx context.Context, pool *pgxpool.Pool, storageClient storage.Client, publicURL string) {
+	uploadSvc := service.NewUploadService(storageClient)
+	prefix := strings.TrimSuffix(publicURL, "/") + "/"
+
+	// Gom tập key duy nhất từ DB.
+	keys := map[string]struct{}{}
+	addURL := func(u string) {
+		u = strings.TrimSpace(u)
+		if u == "" || !strings.HasPrefix(u, prefix) {
+			return
+		}
+		key := strings.TrimPrefix(u, prefix)
+		// Bỏ query string nếu có.
+		if i := strings.IndexByte(key, '?'); i >= 0 {
+			key = key[:i]
+		}
+		if key != "" {
+			keys[key] = struct{}{}
+		}
+	}
+
+	// Tin đăng: images là jsonb mảng chuỗi URL.
+	rows, err := pool.Query(ctx, `SELECT images FROM listings WHERE jsonb_typeof(images) = 'array'`)
+	if err != nil {
+		slog.Error("reorient: query listings", "error", err)
+		os.Exit(1)
+	}
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			continue
+		}
+		var urls []string
+		if err := json.Unmarshal(raw, &urls); err != nil {
+			continue
+		}
+		for _, u := range urls {
+			addURL(u)
+		}
+	}
+	rows.Close()
+
+	// Avatar người dùng.
+	arows, err := pool.Query(ctx, `SELECT avatar_url FROM users WHERE avatar_url IS NOT NULL AND avatar_url <> ''`)
+	if err == nil {
+		for arows.Next() {
+			var u string
+			if err := arows.Scan(&u); err == nil {
+				addURL(u)
+			}
+		}
+		arows.Close()
+	}
+
+	slog.Info("reorient: bắt đầu", "tong_so_anh", len(keys))
+	var changed, skipped, failed int
+	for key := range keys {
+		ok, err := uploadSvc.ReorientStoredImage(ctx, key)
+		switch {
+		case err != nil:
+			failed++
+			slog.Warn("reorient: lỗi", "key", key, "error", err)
+		case ok:
+			changed++
+			slog.Info("reorient: đã nắn", "key", key)
+		default:
+			skipped++
+		}
+	}
+	slog.Info("reorient: xong", "da_nan", changed, "bo_qua", skipped, "loi", failed)
 }
